@@ -80,7 +80,7 @@ static inline int FLIPSIDE(int nside) {
 /* ---------------------------------------------------------------------- */
 
 FixSurfaceGlobal::FixSurfaceGlobal(LAMMPS *lmp, int narg, char **arg) :
-    FixSurface(lmp, narg, arg), tstr(nullptr), xsurf(nullptr), vsurf(nullptr), omegasurf(nullptr),
+    FixSurface(lmp, narg, arg), list(nullptr), listhistory(nullptr), tstr(nullptr), xsurf(nullptr), vsurf(nullptr), omegasurf(nullptr),
     radsurf(nullptr), modeltypes(nullptr), models(nullptr), types2model(nullptr), nb(nullptr),
     ns(nullptr), motions(nullptr), mol2motion(nullptr), points_original(nullptr),
     xsurf_original(nullptr), points_lastneigh(nullptr), pointmove(nullptr), fix_history(nullptr),
