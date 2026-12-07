@@ -59,7 +59,7 @@ using namespace MathConst;
 using namespace MathExtra;
 using namespace SurfExtra;
 
-enum{LINEAR,WIGGLE,ROTATE,TRANSROT,VARIABLE};
+enum{LINEAR,WIGGLE,ROTATE,TRANSROT,VARIABLE,EXTERNALMOVE};
 enum{INTERNAL = 0,EXTERNAL,UNCONNECTED};
 enum{NSQ, BIN};
 
@@ -80,10 +80,11 @@ static inline int FLIPSIDE(int nside) {
 /* ---------------------------------------------------------------------- */
 
 FixSurfaceGlobal::FixSurfaceGlobal(LAMMPS *lmp, int narg, char **arg) :
-    FixSurface(lmp, narg, arg), tstr(nullptr), xsurf(nullptr), vsurf(nullptr), omegasurf(nullptr),
+    FixSurface(lmp, narg, arg), list(nullptr), listhistory(nullptr), tstr(nullptr), xsurf(nullptr), vsurf(nullptr), omegasurf(nullptr),
     radsurf(nullptr), modeltypes(nullptr), models(nullptr), types2model(nullptr), nb(nullptr),
     ns(nullptr), motions(nullptr), mol2motion(nullptr), points_original(nullptr),
-    xsurf_original(nullptr), points_lastneigh(nullptr), pointmove(nullptr), fix_history(nullptr),
+    xsurf_original(nullptr), points_lastneigh(nullptr), pointmove(nullptr), ext_x0(nullptr),
+    ext_x1(nullptr), ext_v(nullptr), fix_history(nullptr),
     zeroes(nullptr), fix_rigid(nullptr), mass_rigid(nullptr), points(nullptr), lines(nullptr),
     tris(nullptr), idsurf(nullptr), neigh_p1(nullptr), pwhich_p1(nullptr), nside_p1(nullptr),
     aflag_p1(nullptr), fflag_p1(nullptr), neigh_p2(nullptr), pwhich_p2(nullptr), nside_p2(nullptr),
@@ -339,6 +340,8 @@ FixSurfaceGlobal::FixSurfaceGlobal(LAMMPS *lmp, int narg, char **arg) :
 
   nmotion = maxmotion = 0;
   anymove = anymove_variable = 0;
+  ext_time[0] = ext_time[1] = 0.0;
+  rmax_surf_bins = 0.0;
 
   nsurf_ghost = -1;
 
@@ -402,6 +405,9 @@ FixSurfaceGlobal::~FixSurfaceGlobal()
   memory->destroy(points_original);
   memory->destroy(xsurf_original);
   memory->destroy(pointmove);
+  memory->destroy(ext_x0);
+  memory->destroy(ext_x1);
+  memory->destroy(ext_v);
 
   memory->sfree(modeltypes);
   for (int i = 0; i < nmodel; i++) delete models[i];
@@ -798,6 +804,7 @@ void FixSurfaceGlobal::initial_integrate(int /*vflag*/)
     else if (mstyle == ROTATE) move_rotate(imotion,i);
     else if (mstyle == TRANSROT) move_transrotate(imotion,i);
     else if (mstyle == VARIABLE) move_variable(imotion,i);
+    else if (mstyle == EXTERNALMOVE) move_external(imotion,i);
   }
 
   // clear pointmove settings
@@ -892,6 +899,7 @@ void FixSurfaceGlobal::pre_neighbor()
       for (j = 0; j < nsurf; j++)
         rmax_surf = MAX(rmax_surf, radsurf[j]);
       MPI_Allreduce(&rmax_surf, &rmax_surf_all, 1, MPI_DOUBLE, MPI_MAX, world);
+      rmax_surf_bins = rmax_surf_all;
 
       // Does NOT yet account for pour/deposit
       double rmax_atom = 0.0, rmax_atom_all;
@@ -1635,6 +1643,17 @@ int FixSurfaceGlobal::modify_param(int narg, char **arg)
     int styleargs = modify_param_move(&motions[imotion],narg-2,&arg[2]);
     int mstyle = motions[imotion].mstyle;
     if (mstyle == VARIABLE) anymove_variable = 1;
+    if (mstyle == EXTERNALMOVE && !ext_x0) {
+      memory->create(ext_x0,npoints,3,"surface/global:ext_x0");
+      memory->create(ext_x1,npoints,3,"surface/global:ext_x1");
+      memory->create(ext_v,npoints,3,"surface/global:ext_v");
+      for (int i = 0; i < npoints; i++)
+        for (int k = 0; k < 3; k++) {
+          ext_x0[i][k] = ext_x1[i][k] = points[i].x[k];
+          ext_v[i][k] = 0.0;
+        }
+      ext_time[0] = ext_time[1] = 0.0;
+    }
     motions[imotion].time_origin = update->ntimestep;
 
     modify->set_fix_mask(this, INITIAL_INTEGRATE);
@@ -1781,7 +1800,7 @@ int FixSurfaceGlobal::modify_param_move(Motion *motion, int narg, char **arg)
     if (strcmp(arg[1], "NULL") == 0) motion->vxflag = 0;
     else {
       motion->vxflag = 1;
-      motion->vx = utils::numeric(FLERR, arg[4], false, lmp);
+      motion->vx = utils::numeric(FLERR, arg[1], false, lmp);
     }
     if (strcmp(arg[2], "NULL") == 0) motion->vyflag = 0;
     else {
@@ -1905,6 +1924,11 @@ int FixSurfaceGlobal::modify_param_move(Motion *motion, int narg, char **arg)
     MathExtra::normalize3(motion->axis,motion->unit);
 
     return 11;
+  }
+
+  if (strcmp(arg[0],"external") == 0) {
+    motion->mstyle = EXTERNALMOVE;
+    return 1;
   }
 
   if (strcmp(arg[0],"variable") == 0) {
@@ -2031,6 +2055,13 @@ void *FixSurfaceGlobal::extract(const char *str, int &dim)
   dim = 0;
   if (strcmp(str,"list") == 0) return list;
   else if (strcmp(str,"listhistory") == 0) return listhistory;
+  // access for EXTERNAL motion drivers
+  else if (strcmp(str,"npoints") == 0) return &npoints;
+  else if (strcmp(str,"points") == 0) return points;    // Point = double[3]
+  else if (strcmp(str,"external/time") == 0) { dim = 1; return ext_time; }
+  else if (strcmp(str,"external/x0") == 0) { dim = 2; return ext_x0; }
+  else if (strcmp(str,"external/x1") == 0) { dim = 2; return ext_x1; }
+  else if (strcmp(str,"external/v") == 0) { dim = 2; return ext_v; }
   return nullptr;
 }
 
@@ -2880,15 +2911,15 @@ void FixSurfaceGlobal::move_linear(int imotion, int i)
     pindex = lines[i].p1;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxflag) pt[0] = points_original[i][0] + vx * delta;
-      if (vyflag) pt[1] = points_original[i][1] + vy * delta;
+      if (vxflag) pt[0] = points_original[pindex][0] + vx * delta;
+      if (vyflag) pt[1] = points_original[pindex][1] + vy * delta;
       pointmove[pindex] = 1;
     }
     pindex = lines[i].p2;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxflag) pt[0] = points_original[i][0] + vx * delta;
-      if (vyflag) pt[1] = points_original[i][1] + vy * delta;
+      if (vxflag) pt[0] = points_original[pindex][0] + vx * delta;
+      if (vyflag) pt[1] = points_original[pindex][1] + vy * delta;
       pointmove[pindex] = 1;
     }
 
@@ -2896,25 +2927,25 @@ void FixSurfaceGlobal::move_linear(int imotion, int i)
     pindex = tris[i].p1;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxflag) pt[0] = points_original[i][0] + vx * delta;
-      if (vyflag) pt[1] = points_original[i][1] + vy * delta;
-      if (vzflag) pt[2] = points_original[i][2] + vz * delta;
+      if (vxflag) pt[0] = points_original[pindex][0] + vx * delta;
+      if (vyflag) pt[1] = points_original[pindex][1] + vy * delta;
+      if (vzflag) pt[2] = points_original[pindex][2] + vz * delta;
       pointmove[pindex] = 1;
     }
     pindex = tris[i].p2;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxflag) pt[0] = points_original[i][0] + vx * delta;
-      if (vyflag) pt[1] = points_original[i][1] + vy * delta;
-      if (vzflag) pt[2] = points_original[i][2] + vz * delta;
+      if (vxflag) pt[0] = points_original[pindex][0] + vx * delta;
+      if (vyflag) pt[1] = points_original[pindex][1] + vy * delta;
+      if (vzflag) pt[2] = points_original[pindex][2] + vz * delta;
       pointmove[pindex] = 1;
     }
     pindex = tris[i].p3;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxflag) pt[0] = points_original[i][0] + vx * delta;
-      if (vyflag) pt[1] = points_original[i][1] + vy * delta;
-      if (vzflag) pt[2] = points_original[i][2] + vz * delta;
+      if (vxflag) pt[0] = points_original[pindex][0] + vx * delta;
+      if (vyflag) pt[1] = points_original[pindex][1] + vy * delta;
+      if (vzflag) pt[2] = points_original[pindex][2] + vz * delta;
       pointmove[pindex] = 1;
     }
   }
@@ -2965,15 +2996,15 @@ void FixSurfaceGlobal::move_wiggle(int imotion, int i)
     pindex = lines[i].p1;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (axflag) pt[0] = points_original[i][0] + ax * sine;
-      if (ayflag) pt[1] = points_original[i][1] + ay * sine;
+      if (axflag) pt[0] = points_original[pindex][0] + ax * sine;
+      if (ayflag) pt[1] = points_original[pindex][1] + ay * sine;
       pointmove[pindex] = 1;
     }
     pindex = lines[i].p2;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (axflag) pt[0] = points_original[i][0] + ax * sine;
-      if (ayflag) pt[1] = points_original[i][1] + ay * sine;
+      if (axflag) pt[0] = points_original[pindex][0] + ax * sine;
+      if (ayflag) pt[1] = points_original[pindex][1] + ay * sine;
       pointmove[pindex] = 1;
     }
 
@@ -2981,25 +3012,25 @@ void FixSurfaceGlobal::move_wiggle(int imotion, int i)
     pindex = tris[i].p1;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (axflag) pt[0] = points_original[i][0] + ax * sine;
-      if (ayflag) pt[1] = points_original[i][1] + ay * sine;
-      if (azflag) pt[2] = points_original[i][2] + az * sine;
+      if (axflag) pt[0] = points_original[pindex][0] + ax * sine;
+      if (ayflag) pt[1] = points_original[pindex][1] + ay * sine;
+      if (azflag) pt[2] = points_original[pindex][2] + az * sine;
       pointmove[pindex] = 1;
     }
     pindex = tris[i].p2;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (axflag) pt[0] = points_original[i][0] + ax * sine;
-      if (ayflag) pt[1] = points_original[i][1] + ay * sine;
-      if (azflag) pt[2] = points_original[i][2] + az * sine;
+      if (axflag) pt[0] = points_original[pindex][0] + ax * sine;
+      if (ayflag) pt[1] = points_original[pindex][1] + ay * sine;
+      if (azflag) pt[2] = points_original[pindex][2] + az * sine;
       pointmove[pindex] = 1;
     }
     pindex = tris[i].p3;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (axflag) pt[0] = points_original[i][0] + ax * sine;
-      if (ayflag) pt[1] = points_original[i][1] + ay * sine;
-      if (azflag) pt[2] = points_original[i][2] + az * sine;
+      if (axflag) pt[0] = points_original[pindex][0] + ax * sine;
+      if (ayflag) pt[1] = points_original[pindex][1] + ay * sine;
+      if (azflag) pt[2] = points_original[pindex][2] + az * sine;
       pointmove[pindex] = 1;
     }
   }
@@ -3361,19 +3392,19 @@ void FixSurfaceGlobal::move_variable(int imotion, int i)
     pindex = lines[i].p1;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxvarstr && !xvarstr) pt[0] += dt*dx;
-      else if (xvarstr) pt[0] = points_original[i][0] + dx;
-      if (vyvarstr && !yvarstr) pt[1] += dt*dy;
-      else if (yvarstr) pt[1] = points_original[i][1] + dy;
+      if (vxvarstr && !xvarstr) pt[0] += dt*vx;
+      else if (xvarstr) pt[0] = points_original[pindex][0] + dx;
+      if (vyvarstr && !yvarstr) pt[1] += dt*vy;
+      else if (yvarstr) pt[1] = points_original[pindex][1] + dy;
       pointmove[pindex] = 1;
     }
     pindex = lines[i].p2;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxvarstr && !xvarstr) pt[0] += dt*dx;
-      else if (xvarstr) pt[0] = points_original[i][0] + dx;
-      if (vyvarstr && !yvarstr) pt[1] += dt*dy;
-      else if (yvarstr) pt[1] = points_original[i][1] + dy;
+      if (vxvarstr && !xvarstr) pt[0] += dt*vx;
+      else if (xvarstr) pt[0] = points_original[pindex][0] + dx;
+      if (vyvarstr && !yvarstr) pt[1] += dt*vy;
+      else if (yvarstr) pt[1] = points_original[pindex][1] + dy;
       pointmove[pindex] = 1;
     }
 
@@ -3381,34 +3412,34 @@ void FixSurfaceGlobal::move_variable(int imotion, int i)
     pindex = tris[i].p1;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxvarstr && !xvarstr) pt[0] += dt*dx;
-      else if (xvarstr) pt[0] = points_original[i][0] + dx;
-      if (vyvarstr && !yvarstr) pt[1] += dt*dy;
-      else if (yvarstr) pt[1] = points_original[i][1] + dy;
-      if (vzvarstr && !zvarstr) pt[2] += dt*dz;
-      else if (zvarstr) pt[2] = points_original[i][2] + dz;
+      if (vxvarstr && !xvarstr) pt[0] += dt*vx;
+      else if (xvarstr) pt[0] = points_original[pindex][0] + dx;
+      if (vyvarstr && !yvarstr) pt[1] += dt*vy;
+      else if (yvarstr) pt[1] = points_original[pindex][1] + dy;
+      if (vzvarstr && !zvarstr) pt[2] += dt*vz;
+      else if (zvarstr) pt[2] = points_original[pindex][2] + dz;
       pointmove[pindex] = 1;
     }
     pindex = tris[i].p2;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxvarstr && !xvarstr) pt[0] += dt*dx;
-      else if (xvarstr) pt[0] = points_original[i][0] + dx;
-      if (vyvarstr && !yvarstr) pt[1] += dt*dy;
-      else if (yvarstr) pt[1] = points_original[i][1] + dy;
-      if (vzvarstr && !zvarstr) pt[2] += dt*dz;
-      else if (zvarstr) pt[2] = points_original[i][2] + dz;
+      if (vxvarstr && !xvarstr) pt[0] += dt*vx;
+      else if (xvarstr) pt[0] = points_original[pindex][0] + dx;
+      if (vyvarstr && !yvarstr) pt[1] += dt*vy;
+      else if (yvarstr) pt[1] = points_original[pindex][1] + dy;
+      if (vzvarstr && !zvarstr) pt[2] += dt*vz;
+      else if (zvarstr) pt[2] = points_original[pindex][2] + dz;
       pointmove[pindex] = 1;
     }
     pindex = tris[i].p3;
     if (!pointmove[pindex]) {
       pt = points[pindex].x;
-      if (vxvarstr && !xvarstr) pt[0] += dt*dx;
-      else if (xvarstr) pt[0] = points_original[i][0] + dx;
-      if (vyvarstr && !yvarstr) pt[1] += dt*dy;
-      else if (yvarstr) pt[1] = points_original[i][1] + dy;
-      if (vzvarstr && !zvarstr) pt[2] += dt*dz;
-      else if (zvarstr) pt[2] = points_original[i][2] + dz;
+      if (vxvarstr && !xvarstr) pt[0] += dt*vx;
+      else if (xvarstr) pt[0] = points_original[pindex][0] + dx;
+      if (vyvarstr && !yvarstr) pt[1] += dt*vy;
+      else if (yvarstr) pt[1] = points_original[pindex][1] + dy;
+      if (vzvarstr && !zvarstr) pt[2] += dt*vz;
+      else if (zvarstr) pt[2] = points_original[pindex][2] + dz;
       pointmove[pindex] = 1;
     }
   }
@@ -3426,7 +3457,7 @@ void FixSurfaceGlobal::move_variable(int imotion, int i)
     xsurf[i][0] = xsurf_original[i][0] + dx;
   } else if (vxvarstr) {
     vsurf[i][0] = vx;
-    xsurf[i][0] += dt*dx;
+    xsurf[i][0] += dt*vx;
   }
 
   if (yvarstr && vyvarstr) {
@@ -3436,18 +3467,98 @@ void FixSurfaceGlobal::move_variable(int imotion, int i)
     xsurf[i][1] = xsurf_original[i][1] + dy;
   } else if (vyvarstr) {
     vsurf[i][1] = vy;
-    xsurf[i][1] += dt*dy;
+    xsurf[i][1] += dt*vy;
   }
 
   if (zvarstr && vzvarstr) {
-    vsurf[i][2] = vx;
+    vsurf[i][2] = vz;
     xsurf[i][2] = xsurf_original[i][2] + dz;
   } else if (zvarstr) {
     xsurf[i][2] = xsurf_original[i][2] + dz;
   } else if (vzvarstr) {
     vsurf[i][2] = vz;
-    xsurf[i][2] += dt*dz;
+    xsurf[i][2] += dt*vz;
   }
+}
+
+/* -------------------------------------------------------------------------
+   external move: points follow positions supplied by a driver code
+   X = X0 + s (X1 - X0), s = (t - t0) / (t1 - t0) clamped to [0,1]
+   the surf deforms, so its centroid, radius and normal are recomputed;
+   its contact velocity is the average of the supplied point velocities
+------------------------------------------------------------------------- */
+
+void FixSurfaceGlobal::move_external(int /*imotion*/, int i)
+{
+  const double t = update->atime + (update->ntimestep - update->atimestep) * update->dt;
+  double s = 1.0;
+  if (ext_time[1] > ext_time[0]) {
+    s = (t - ext_time[0]) / (ext_time[1] - ext_time[0]);
+    s = MAX(0.0, MIN(1.0, s));
+  }
+
+  int pts[3];
+  int np;
+  if (dimension == 2) {
+    np = 2;
+    pts[0] = lines[i].p1;
+    pts[1] = lines[i].p2;
+  } else {
+    np = 3;
+    pts[0] = tris[i].p1;
+    pts[1] = tris[i].p2;
+    pts[2] = tris[i].p3;
+  }
+
+  for (int m = 0; m < np; m++) {
+    const int pindex = pts[m];
+    if (pointmove[pindex]) continue;
+    double *pt = points[pindex].x;
+    for (int k = 0; k < 3; k++) pt[k] = ext_x0[pindex][k] + s * (ext_x1[pindex][k] - ext_x0[pindex][k]);
+    if (dimension == 2) pt[2] = 0.0;
+    pointmove[pindex] = 1;
+  }
+
+  // centroid, radius, normal, velocity of the deformed surf
+
+  double delta[3], p12[3], p13[3];
+  for (int k = 0; k < 3; k++) {
+    xsurf[i][k] = 0.0;
+    vsurf[i][k] = 0.0;
+    for (int m = 0; m < np; m++) {
+      xsurf[i][k] += points[pts[m]].x[k];
+      vsurf[i][k] += ext_v[pts[m]][k];
+    }
+    xsurf[i][k] /= np;
+    vsurf[i][k] /= np;
+  }
+  omegasurf[i][0] = omegasurf[i][1] = omegasurf[i][2] = 0.0;
+
+  double rsq = 0.0;
+  for (int m = 0; m < np; m++) {
+    MathExtra::sub3(points[pts[m]].x, xsurf[i], delta);
+    rsq = MAX(rsq, MathExtra::lensq3(delta));
+  }
+  radsurf[i] = sqrt(rsq);
+
+  MathExtra::sub3(points[pts[1]].x, points[pts[0]].x, p12);
+  if (dimension == 2) {
+    double zunit[3] = {0.0, 0.0, 1.0};
+    MathExtra::cross3(zunit, p12, lines[i].norm);
+    MathExtra::norm3(lines[i].norm);
+  } else {
+    MathExtra::sub3(points[pts[2]].x, points[pts[0]].x, p13);
+    MathExtra::cross3(p12, p13, tris[i].norm);
+    MathExtra::norm3(tris[i].norm);
+  }
+
+  // the BIN stencil was sized with the largest surf radius at the first neighbor build
+
+  if (neigh_style == BIN && rmax_surf_bins > 0.0 && radsurf[i] > rmax_surf_bins * (1.0 + 1.0e-10))
+    error->one(FLERR,
+               "Fix surface/global external motion grew surf {} to radius {} beyond the "
+               "neighbor bin size {}; use a finer surface or the neighbor nsq option",
+               i + 1, radsurf[i], rmax_surf_bins);
 }
 
 /* ----------------------------------------------------------------------

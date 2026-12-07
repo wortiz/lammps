@@ -124,6 +124,13 @@ class FixSurfaceGlobal : public FixSurface {
                        // -1 = non-moving surf mol
 
   double **points_original, **xsurf_original;
+
+  // EXTERNAL motion: per-point positions set by a driver code (e.g. a coupled FE mesh)
+  // point = ext_x0 + s (ext_x1 - ext_x0), s = (t - ext_time[0]) / (ext_time[1] - ext_time[0])
+  // vsurf = average of ext_v over the points of a surf (contact velocity)
+  double **ext_x0, **ext_x1, **ext_v;
+  double ext_time[2];
+  double rmax_surf_bins;    // max surf radius used to size the BIN stencil, 0 if unset
   double **points_lastneigh;
   int *pointmove;
 
@@ -248,6 +255,7 @@ class FixSurfaceGlobal : public FixSurface {
   void move_transrotate(int, int);
   void move_rotate_point(int, double *, double *, double, double);
   void move_variable(int, int);
+  void move_external(int, int);
 };
 
 }    // namespace LAMMPS_NS

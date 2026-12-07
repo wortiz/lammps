@@ -329,13 +329,14 @@ follows:
 
        *move* values = smol mstyle args
           smol =  numeric surface molecule ID(s) (see comma-separated, asterisk form below)
-          mstyle = *none* or *linear* or *wiggle* or *rotate* or *transrot* or *variable*
+          mstyle = *none* or *linear* or *wiggle* or *rotate* or *transrot* or *variable* or *external*
            *none* args = none
            *linear* args = Vx Vy Vz
            *wiggle* args = Ax Ay Az period
            *rotate* args = Px Py Pz Rx Ry Rz period
            *transrot* args = Vx Vy Vz Px Py Pz Rx Ry Rz period
            *variable* args = v_dx v_dy v_dz v_vx v_vy v_vz
+           *external* args = none
        *type/region* values = stype region-ID
          stype = numeric surface type
          region-ID = ID of a region previously defined by the :doc:`region <region>` command
@@ -381,6 +382,30 @@ variables for a particular x,y,z component are specified as NULL, then
 no change is made to those position or velocity components of an
 individual triangle/line, which is different than the explanation given
 by the :doc:`fix move <fix_move>` command for individual particles.
+
+The move *external* style lets a driver code, typically a coupled
+finite-element solver calling LAMMPS as a library, move every surface
+point independently, so the surfaces can deform (e.g. follow a moving
+mesh boundary).  The driver obtains pointers with the fix's *extract()*
+method (from C++, ``modify->get_fix_by_id(id)->extract(name, dim)``):
+
+* "npoints" (int), "points" (npoints x 3 doubles, the current point
+  coordinates in surface point order)
+* "external/x0", "external/x1", "external/v" (double \*\*, npoints x 3)
+* "external/time" (2 doubles: t0, t1)
+
+At each timestep, with :math:`t` the simulation time at the end of the
+step, each point moves to :math:`x_0 + s (x_1 - x_0)` with
+:math:`s = (t - t_0)/(t_1 - t_0)` clamped to [0,1] (:math:`s = 1` if
+:math:`t_1 \le t_0`).  Each surface's centroid, bounding radius and
+normal are recomputed, its angular velocity is zero, and its contact
+velocity is the average of "external/v" over its points.  When the
+style is enabled x0 and x1 are the current points, v is zero, and
+t0 = t1 = 0, so nothing moves until the driver sets them.  With the
+default *neighbor bin* option, a surface may not grow beyond the largest
+surface radius at the first neighbor list build (an error is raised);
+connectivity between surfaces is not recomputed, so the deformation
+should not change the angles between connected surfaces much.
 
 Note that for *local* surfaces (see the :doc:`fix surface/local
 <fix_surface_local>` doc page) the same motion operations can be
